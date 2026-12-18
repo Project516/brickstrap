@@ -223,7 +223,8 @@ tar --delete -f $work/root.tar ./boot/flash 2> /dev/null || true
 mkdir -p $work/mnt/boot/flash
 tar -rf $work/root.tar -C $work/mnt ./boot/flash
 
-mkfs.vfat -n "$BOOT_LABEL" -C $work/fat.img $(( fat_size / 2 )) > /dev/null
+# -h: record the partition offset, as a FAT formatted in place would.
+mkfs.vfat -n "$BOOT_LABEL" -h $FAT_START -C $work/fat.img $(( fat_size / 2 )) > /dev/null
 if [ -n "$(ls -A $work/flash)" ]; then
     mcopy -i $work/fat.img -s $work/flash/* ::/
 fi
