@@ -146,17 +146,6 @@ function brickstrap_mb_to_sectors()
 
 function brickstrap_create_image()
 {
-    for SYSTEM_KERNEL_IMAGE in /boot/vmlinuz-*; do
-        if [ ! -r "${SYSTEM_KERNEL_IMAGE}" ]; then
-            echo "Cannot read ${SYSTEM_KERNEL_IMAGE} needed by guestfish"
-            echo "Set permission with 'sudo chmod +r /boot/vmlinuz-*'"
-            exit 1
-        fi
-    done
-
-    # TODO: Test if virtualization is in use (such as VirtualBox is running)
-    # and show error message explaining the situation.
-
     if [ ! -n "$BRICKSTRAP_TAR_FILE" ]; then
         echo "Error: tar file name not specified"
         brickstrap_show_usage
@@ -192,21 +181,62 @@ function brickstrap_create_image()
     BRICKSTRAP_FAT_START=$(brickstrap_mb_to_sectors 4)
     BRICKSTRAP_EXT_START=$(brickstrap_mb_to_sectors 52)
 
+    tar_dir=$(cd "$(dirname "$BRICKSTRAP_TAR_FILE")" && pwd)
+    img_dir=$(cd "$(dirname "$BRICKSTRAP_IMAGE_FILE_NAME")" && pwd)
+
     echo "Creating $BRICKSTRAP_IMAGE_FILE_NAME from $BRICKSTRAP_TAR_FILE..."
 
-    guestfish -N "$BRICKSTRAP_IMAGE_FILE_NAME"=disk:$BRICKSTRAP_IMAGE_FILE_SIZE -- \
-        part-init /dev/sda mbr : \
-        part-add /dev/sda primary $BRICKSTRAP_FAT_START $(( $BRICKSTRAP_EXT_START - 1 )) : \
-        part-add /dev/sda primary $BRICKSTRAP_EXT_START -1 : \
-        part-set-mbr-id /dev/sda 1 0x0b : \
-        mkfs fat /dev/sda1 : \
-        set-label /dev/sda1 ${BRICKSTRAP_BOOT_PART_LABEL} : \
-        mkfs ext4 /dev/sda2 : \
-        set-label /dev/sda2 ${BRICKSTRAP_ROOT_PART_LABEL} : \
-        mount /dev/sda2 / : \
-        mkdir-p /boot/flash : \
-        mount /dev/sda1 /boot/flash : \
-        tar-in "$BRICKSTRAP_TAR_FILE" / : \
+    # Runs in a container, so the host needs only docker, not root.
+    # mke2fs fills the root filesystem straight from the tar (libarchive).
+    docker run --rm \
+        -v "$tar_dir:/in:ro" -v "$img_dir:/out" \
+        -e TAR="/in/$(basename "$BRICKSTRAP_TAR_FILE")" \
+        -e IMG="/out/$(basename "$BRICKSTRAP_IMAGE_FILE_NAME")" \
+        -e SIZE="$BRICKSTRAP_IMAGE_FILE_SIZE" \
+        -e FAT_START="$BRICKSTRAP_FAT_START" -e EXT_START="$BRICKSTRAP_EXT_START" \
+        -e BOOT_LABEL="$BRICKSTRAP_BOOT_PART_LABEL" \
+        -e ROOT_LABEL="$BRICKSTRAP_ROOT_PART_LABEL" \
+        -e OWNER="$(id -u):$(id -g)" \
+        debian:trixie-slim bash -c '
+set -e
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq --no-install-recommends \
+    e2fsprogs libarchive13t64 mtools dosfstools fdisk > /dev/null
+
+work=$(mktemp -d /out/.brickstrap-XXXXXX)
+trap "rm -rf $work" EXIT
+
+rm -f "$IMG"
+truncate -s "$SIZE" "$IMG"
+total=$(( $(stat -c %s "$IMG") / 512 ))
+fat_size=$(( EXT_START - FAT_START ))
+ext_size=$(( total - EXT_START ))
+printf "label: dos\nstart=%d, size=%d, type=b\nstart=%d, size=%d, type=83\n" \
+    $FAT_START $fat_size $EXT_START $ext_size | sfdisk -q "$IMG"
+
+# /boot/flash goes on the FAT partition, everything else on ext4.
+mkdir -p $work/flash
+tar -xf "$TAR" -C $work/flash --strip-components=3 ./boot/flash 2> /dev/null || true
+cp "$TAR" $work/root.tar
+tar --delete -f $work/root.tar ./boot/flash 2> /dev/null || true
+mkdir -p $work/mnt/boot/flash
+tar -rf $work/root.tar -C $work/mnt ./boot/flash
+
+mkfs.vfat -n "$BOOT_LABEL" -C $work/fat.img $(( fat_size / 2 )) > /dev/null
+if [ -n "$(ls -A $work/flash)" ]; then
+    mcopy -i $work/fat.img -s $work/flash/* ::/
+fi
+
+# The 2018 EV3 u-boot cannot read metadata_csum_seed. orphan_file needs a
+# newer e2fsck than older hosts have.
+mke2fs -q -F -t ext4 -O ^metadata_csum_seed,^orphan_file -L "$ROOT_LABEL" \
+    -d $work/root.tar $work/ext.img $(( ext_size / 2 ))k
+
+dd if=$work/fat.img of="$IMG" bs=512 seek=$FAT_START conv=notrunc,sparse status=none
+dd if=$work/ext.img of="$IMG" bs=512 seek=$EXT_START conv=notrunc,sparse status=none
+chown "$OWNER" "$IMG"
+'
 
     echo "done"
 }

@@ -144,8 +144,8 @@ The following environment variables are used by the `create-image` command.
 `BRICKSTRAP_IMAGE_FILE_SIZE`
 : This specifies the size of the disk image that is created. The default is
 `3800M` (chosen to fit on any 4GB media - sometimes you don't get the full 4GB).
-The FAT partition size is currently fixed at 48MB. See the `guestfish` man page
-for allowable size suffixes and their definitions.
+The FAT partition size is currently fixed at 48MB. The size is passed to
+`truncate`, so it takes the same suffixes (`K`, `M`, `G`).
 
 `BRICKSTRAP_BOOT_PART_LABEL`
 : This specifies the boot partition label. The default is `BOOT`. Cannot exceed
